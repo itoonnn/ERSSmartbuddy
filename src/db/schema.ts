@@ -28,7 +28,20 @@ export const receiptDrafts = pgTable("receipt_drafts", {
   fileName: text("file_name").notNull(),
   fileMimeType: text("file_mime_type").notNull(),
   extractedText: text("extracted_text").notNull(),
-  extractionSource: text("extraction_source").notNull().default("ocr"),
+  extractionSource: text("extraction_source").notNull().default("gemini"),
+  extractionStatus: text("extraction_status").notNull().default("fallback"),
+  extractionModel: text("extraction_model"),
+  documentType: text("document_type"),
+  description: text("description"),
+  fieldConfidence: jsonb("field_confidence")
+    .$type<Record<string, number | null>>()
+    .notNull()
+    .default(sql`'{}'::jsonb`),
+  missingFields: jsonb("missing_fields")
+    .$type<string[]>()
+    .notNull()
+    .default(sql`'[]'::jsonb`),
+  rawModelOutput: jsonb("raw_model_output").$type<Record<string, unknown> | null>(),
   merchantName: text("merchant_name").notNull(),
   receiptDate: date("receipt_date").notNull(),
   totalAmount: numeric("total_amount", { precision: 12, scale: 2 }).notNull(),
@@ -40,7 +53,7 @@ export const receiptDrafts = pgTable("receipt_drafts", {
     precision: 12,
     scale: 2,
   }).notNull(),
-  status: text("status").notNull().default("draft"),
+  status: text("status").notNull().default("review"),
   warnings: jsonb("warnings")
     .$type<Array<Record<string, unknown>>>()
     .notNull()

@@ -13,13 +13,25 @@ export type UserProfile = {
   approverName: string;
 };
 
+export type ExtractionStatus = "success" | "partial" | "failed" | "fallback";
+export type ExtractionSource = "gemini" | "mock-fallback" | "sample" | "manual";
+
+export type FieldConfidence = Record<string, number | null>;
+
 export type ReceiptDraft = {
   id: string;
   userId: string;
   fileName: string;
   fileMimeType: string;
   extractedText: string;
-  extractionSource: "ocr" | "pdf-text" | "mock-fallback" | "sample";
+  extractionSource: ExtractionSource;
+  extractionStatus: ExtractionStatus;
+  extractionModel: string | null;
+  documentType: string | null;
+  description: string | null;
+  fieldConfidence: FieldConfidence;
+  missingFields: string[];
+  rawModelOutput: Record<string, unknown> | null;
   merchantName: string;
   receiptDate: string;
   totalAmount: string;
@@ -53,7 +65,11 @@ export type ClaimStatus = {
 
 export type AuditEvent = {
   id: string;
+  receiptDraftId: string | null;
   eventType: string;
+  actorUserId: string | null;
+  actorName?: string | null;
+  actorEmail?: string | null;
   payload: Record<string, unknown>;
   createdAt: string;
 };

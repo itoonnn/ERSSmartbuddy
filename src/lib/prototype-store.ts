@@ -30,6 +30,17 @@ function now() {
   return new Date().toISOString();
 }
 
+function toUser(row: typeof users.$inferSelect): UserProfile {
+  return {
+    id: row.id,
+    email: row.email,
+    name: row.name,
+    role: row.role,
+    department: row.department,
+    approverName: row.approverName,
+  };
+}
+
 function toDraft(row: typeof receiptDrafts.$inferSelect): ReceiptDraft {
   return {
     id: row.id,
@@ -38,6 +49,13 @@ function toDraft(row: typeof receiptDrafts.$inferSelect): ReceiptDraft {
     fileMimeType: row.fileMimeType,
     extractedText: row.extractedText,
     extractionSource: row.extractionSource as ReceiptDraft["extractionSource"],
+    extractionStatus: row.extractionStatus as ReceiptDraft["extractionStatus"],
+    extractionModel: row.extractionModel,
+    documentType: row.documentType,
+    description: row.description,
+    fieldConfidence: row.fieldConfidence ?? {},
+    missingFields: row.missingFields ?? [],
+    rawModelOutput: row.rawModelOutput ?? null,
     merchantName: row.merchantName,
     receiptDate: row.receiptDate,
     totalAmount: row.totalAmount,
@@ -53,21 +71,57 @@ function toDraft(row: typeof receiptDrafts.$inferSelect): ReceiptDraft {
   };
 }
 
-function toAudit(row: typeof receiptAuditEvents.$inferSelect): AuditEvent {
+function toAudit(row: typeof receiptAuditEvents.$inferSelect, actor?: UserProfile | null): AuditEvent {
   return {
     id: row.id,
+    receiptDraftId: row.receiptDraftId,
     eventType: row.eventType,
+    actorUserId: row.actorUserId,
+    actorName: actor?.name ?? null,
+    actorEmail: actor?.email ?? null,
     payload: row.payload,
     createdAt: row.createdAt.toISOString(),
   };
 }
 
-export async function getPilotUser(): Promise<UserProfile> {
+async function ensurePilotUser() {
   const db = getDb();
   if (!db) return PILOT_USER;
 
-  const [user] = await db.select().from(users).where(eq(users.email, PILOT_USER.email)).limit(1);
-  return user ?? PILOT_USER;
+  const [existing] = await db.select().from(users).where(eq(users.email, PILOT_USER.email)).limit(1);
+  if (existing) return toUser(existing);
+
+  const [created] = await db.insert(users).values(PILOT_USER).onConflictDoNothing().returning();
+  return created ? toUser(created) : PILOT_USER;
+}
+
+export async function listUsers(): Promise<UserProfile[]> {
+  const db = getDb();
+  if (!db) return memory.users;
+
+  const rows = await db.select().from(users).limit(10);
+  if (rows.length === 0) return [await ensurePilotUser()];
+  return rows.map(toUser);
+}
+
+export async function getUserById(id: string): Promise<UserProfile | null> {
+  const db = getDb();
+  if (!db) return memory.users.find((user) => user.id === id) ?? null;
+
+  const [row] = await db.select().from(users).where(eq(users.id, id)).limit(1);
+  return row ? toUser(row) : null;
+}
+
+export async function getUserByEmail(email: string): Promise<UserProfile | null> {
+  const db = getDb();
+  if (!db) return memory.users.find((user) => user.email.toLowerCase() === email.toLowerCase()) ?? null;
+
+  const [row] = await db.select().from(users).where(eq(users.email, email.toLowerCase())).limit(1);
+  return row ? toUser(row) : null;
+}
+
+export async function getPilotUser(): Promise<UserProfile> {
+  return ensurePilotUser();
 }
 
 export async function createReceiptDraft(input: Omit<ReceiptDraft, "id" | "createdAt" | "updatedAt">) {
@@ -80,12 +134,21 @@ export async function createReceiptDraft(input: Omit<ReceiptDraft, "id" | "creat
       updatedAt: now(),
     };
     memory.drafts.unshift(draft);
-    memory.audit.unshift({
-      id: crypto.randomUUID(),
-      eventType: "receipt.extracted",
-      payload: { draftId: draft.id, source: draft.extractionSource, warnings: draft.warnings },
-      createdAt: now(),
+    await createAuditEvent(draft.id, input.userId, "receipt.uploaded", {
+      fileName: draft.fileName,
+      fileMimeType: draft.fileMimeType,
     });
+    await createAuditEvent(draft.id, input.userId, "receipt.extracted", {
+      source: draft.extractionSource,
+      status: draft.extractionStatus,
+      model: draft.extractionModel,
+      warnings: draft.warnings,
+    });
+    if (draft.extractionStatus === "fallback") {
+      await createAuditEvent(draft.id, input.userId, "receipt.fallback_used", {
+        reason: draft.rawModelOutput?.fallbackReason ?? "fallback extraction state",
+      });
+    }
     return draft;
   }
 
@@ -97,6 +160,13 @@ export async function createReceiptDraft(input: Omit<ReceiptDraft, "id" | "creat
       fileMimeType: input.fileMimeType,
       extractedText: input.extractedText,
       extractionSource: input.extractionSource,
+      extractionStatus: input.extractionStatus,
+      extractionModel: input.extractionModel,
+      documentType: input.documentType,
+      description: input.description,
+      fieldConfidence: input.fieldConfidence,
+      missingFields: input.missingFields,
+      rawModelOutput: input.rawModelOutput,
       merchantName: input.merchantName,
       receiptDate: input.receiptDate,
       totalAmount: input.totalAmount,
@@ -110,10 +180,21 @@ export async function createReceiptDraft(input: Omit<ReceiptDraft, "id" | "creat
     })
     .returning();
 
+  await createAuditEvent(draft.id, input.userId, "receipt.uploaded", {
+    fileName: input.fileName,
+    fileMimeType: input.fileMimeType,
+  });
   await createAuditEvent(draft.id, input.userId, "receipt.extracted", {
     source: input.extractionSource,
+    status: input.extractionStatus,
+    model: input.extractionModel,
     warnings: input.warnings,
   });
+  if (input.extractionStatus === "fallback") {
+    await createAuditEvent(draft.id, input.userId, "receipt.fallback_used", {
+      reason: input.rawModelOutput?.fallbackReason ?? "fallback extraction state",
+    });
+  }
 
   return toDraft(draft);
 }
@@ -121,19 +202,15 @@ export async function createReceiptDraft(input: Omit<ReceiptDraft, "id" | "creat
 export async function updateReceiptDraft(
   id: string,
   userId: string,
-  changes: Partial<Pick<ReceiptDraft, "merchantName" | "receiptDate" | "totalAmount" | "currency" | "taxAmount" | "expenseCategory" | "warnings" | "status">>,
+  changes: Partial<Pick<ReceiptDraft, "merchantName" | "receiptDate" | "totalAmount" | "currency" | "taxAmount" | "expenseCategory" | "description" | "warnings" | "status" | "missingFields">>,
+  auditPayload: Record<string, unknown> = { changes },
 ) {
   const db = getDb();
   if (!db) {
-    const index = memory.drafts.findIndex((draft) => draft.id === id);
+    const index = memory.drafts.findIndex((draft) => draft.id === id && draft.userId === userId);
     if (index === -1) return null;
     memory.drafts[index] = { ...memory.drafts[index], ...changes, updatedAt: now() };
-    memory.audit.unshift({
-      id: crypto.randomUUID(),
-      eventType: "receipt.edited",
-      payload: { draftId: id, changes },
-      createdAt: now(),
-    });
+    await createAuditEvent(id, userId, "receipt.saved_to_database", auditPayload);
     return memory.drafts[index];
   }
 
@@ -147,14 +224,24 @@ export async function updateReceiptDraft(
     .returning();
 
   if (!draft) return null;
-  await createAuditEvent(id, userId, "receipt.edited", { changes });
+  await createAuditEvent(id, userId, "receipt.saved_to_database", auditPayload);
   return toDraft(draft);
 }
 
 export async function createAuditEvent(receiptDraftId: string, actorUserId: string, eventType: string, payload: Record<string, unknown>) {
   const db = getDb();
+  const actor = memory.users.find((user) => user.id === actorUserId) ?? null;
   if (!db) {
-    memory.audit.unshift({ id: crypto.randomUUID(), eventType, payload, createdAt: now() });
+    memory.audit.unshift({
+      id: crypto.randomUUID(),
+      receiptDraftId,
+      eventType,
+      actorUserId,
+      actorName: actor?.name ?? null,
+      actorEmail: actor?.email ?? null,
+      payload,
+      createdAt: now(),
+    });
     return;
   }
 
@@ -166,11 +253,16 @@ export async function createAuditEvent(receiptDraftId: string, actorUserId: stri
   });
 }
 
-export async function listRecentDrafts(limit = 5) {
+export async function listRecentDrafts(limit = 5, userId?: string) {
   const db = getDb();
-  if (!db) return memory.drafts.slice(0, limit);
+  if (!db) {
+    const drafts = userId ? memory.drafts.filter((draft) => draft.userId === userId) : memory.drafts;
+    return drafts.slice(0, limit);
+  }
 
-  const rows = await db.select().from(receiptDrafts).orderBy(desc(receiptDrafts.createdAt)).limit(limit);
+  const rows = userId
+    ? await db.select().from(receiptDrafts).where(eq(receiptDrafts.userId, userId)).orderBy(desc(receiptDrafts.updatedAt)).limit(limit)
+    : await db.select().from(receiptDrafts).orderBy(desc(receiptDrafts.updatedAt)).limit(limit);
   return rows.map(toDraft);
 }
 
@@ -178,8 +270,12 @@ export async function listAuditEvents(limit = 20) {
   const db = getDb();
   if (!db) return memory.audit.slice(0, limit);
 
-  const rows = await db.select().from(receiptAuditEvents).orderBy(desc(receiptAuditEvents.createdAt)).limit(limit);
-  return rows.map(toAudit);
+  const [rows, userRows] = await Promise.all([
+    db.select().from(receiptAuditEvents).orderBy(desc(receiptAuditEvents.createdAt)).limit(limit),
+    db.select().from(users),
+  ]);
+  const actorMap = new Map(userRows.map((user) => [user.id, toUser(user)]));
+  return rows.map((row) => toAudit(row, actorMap.get(row.actorUserId)));
 }
 
 export async function listPolicySnippets() {
